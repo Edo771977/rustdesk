@@ -1670,9 +1670,8 @@ impl Client {
         // callers fall back to a fresh relay connection rather than proceeding on that channel.
         // Without a trusted identity (absent, or unverifiable under our configured root) no
         // binding is possible at all; WebRTC then proceeds like TCP's non-secure fallback —
-        // DTLS-encrypted but reported unsecured. TCP/UDP/relay follow the same rule: with a
-        // verified identity, falling back to plaintext would let a relay or on-path attacker
-        // strip encryption and capture the login exchange.
+        // DTLS-encrypted but reported unsecured. TCP/UDP/relay fail closed the same way once a
+        // trusted identity is established: a peer that cannot prove it is not offered plaintext.
         let is_webrtc = conn.is_webrtc();
         let mut sign_pk = None;
         let mut option_pk = None;
@@ -1750,16 +1749,41 @@ impl Client {
                                     },
                                 )?;
                             } else {
-                                bail!("Handshake id mismatch (possible MITM)");
+                                if is_webrtc {
+                                    bail!("WebRTC handshake id mismatch (possible MITM)");
+                                }
+                                log::error!("Handshake failed: sign failure");
+                                bail!("Handshake failed: the peer signed another ID");
                             }
                         } else {
-                            bail!("Peer identity could not be verified (possible MITM)");
+                            if is_webrtc {
+                                bail!("WebRTC peer identity could not be verified (refusing unbound channel)");
+                            }
+                            // The empty key still has the peer register its key again, in case
+                            // the server holds a stale one, so a later attempt can verify. A KCP
+                            // stream only queues what it sends, and dropping it stops the queue.
+                            log::error!("Handshake failed: the peer's identity could not be verified");
+                            let mut msg_out = Message::new();
+                            msg_out.set_public_key(PublicKey::new());
+                            conn.send(&msg_out).await?;
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            // `Client::start` adds ": Please try later" to an error that starts
+                            // with `Failed`, and the UI translates that part.
+                            bail!("Failed to verify the peer's identity");
                         }
                     } else {
-                        bail!("Handshake received an unexpected message type");
+                        if is_webrtc {
+                            bail!("WebRTC handshake received an unexpected message type");
+                        }
+                        log::error!("Handshake failed: invalid message type");
+                        bail!("Handshake failed: invalid message type");
                     }
                 } else {
-                    bail!("Handshake received a malformed message");
+                    if is_webrtc {
+                        bail!("WebRTC handshake received a malformed message");
+                    }
+                    log::error!("Handshake failed: invalid message format");
+                    bail!("Handshake failed: invalid message format");
                 }
             }
             None => {
@@ -6034,34 +6058,48 @@ mod kx_tests {
         assert_eq!(seen.picked, 1);
         assert!(!seen.decrypted && !decrypted);
     }
+
     #[tokio::test]
-    async fn test_a_tampered_first_frame_from_a_verified_peer_is_refused() {
+    async fn test_a_peer_that_cannot_prove_the_vouched_identity_gets_no_session() {
         let (rs_pk, rs_sk) = sign::gen_keypair();
-        let (sign_pk, _) = sign::gen_keypair();
-        let signed_id_pk = sign::sign(
-            &IdPk {
+        let (vouched_pk, _) = sign::gen_keypair();
+        let (_, other_sk) = sign::gen_keypair();
+        let id_pk = |pk: &[u8]| {
+            IdPk {
                 id: PEER_ID.to_owned(),
-                pk: sign_pk.0.to_vec().into(),
+                pk: pk.to_vec().into(),
                 ..Default::default()
             }
             .write_to_bytes()
-            .unwrap(),
-            &rs_sk,
-        );
+            .unwrap()
+        };
+        let signed_id_pk = sign::sign(&id_pk(&vouched_pk.0), &rs_sk);
         let listener = hbb_common::tcp::new_listener("127.0.0.1:0", false)
             .await
             .unwrap();
         let host = listener.local_addr().unwrap().to_string();
-        tokio::spawn(async move {
+        let peer = tokio::spawn(async move {
             let (stream, addr) = listener.accept().await.unwrap();
             let mut s = FramedStream::from(stream, addr);
-            s.send_raw(vec![0xff; 8]).await.unwrap();
-            let _ = s.next().await;
+            let (our_pk_b, _) = box_::gen_keypair();
+            let mut msg = Message::new();
+            msg.set_signed_id(SignedId {
+                id: sign::sign(&id_pk(&our_pk_b.0), &other_sk).into(),
+                ..Default::default()
+            });
+            s.send(&msg).await.unwrap();
+            let bytes = s.next().await.unwrap().unwrap();
+            Message::parse_from_bytes(&bytes).unwrap()
         });
-        let mut conn = connect_tcp(host, 3000).await.unwrap();
+        let mut conn = Stream::Tcp(FramedStream::new(host, None, 3000).await.unwrap());
         let res =
             Client::secure_connection(PEER_ID, signed_id_pk, &crate::encode64(rs_pk.0), &mut conn)
                 .await;
         assert!(res.is_err());
+        drop(conn);
+        // An empty key, so a peer behind a stale registration registers its key again.
+        let reply = peer.await.unwrap();
+        assert!(matches!(reply.union,
+            Some(message::Union::PublicKey(pk)) if pk.asymmetric_value.is_empty()));
     }
 }
